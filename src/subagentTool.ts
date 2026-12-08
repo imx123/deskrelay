@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { CHILD_ENV } from "./childProcess.js";
 import { log } from "./log.js";
 import { resolveWorkingDirectory } from "./powershell.js";
-import { claudeBinaryProblem, isValidModelId, listConfiguredModels, resolveClaudeBinary } from "./subagentShared.js";
+import { claudeBinaryProblem, collectGitSummary, isValidModelId, listConfiguredModels, resolveClaudeBinary } from "./subagentShared.js";
 import {
   type SubagentBackend,
   type SubagentEffort,
@@ -20,6 +20,37 @@ import { fail, failWith, ok, type ToolResult } from "./toolResult.js";
 const DEFAULT_EFFORT: SubagentEffort = "high";
 const MAX_CONCURRENT_SUBAGENTS = 6;
 const MAX_RETURN_CHARS = 16_000;
+const OBJECTIVE_PREVIEW_CHARS = 120;
+const WAIT_POLL_MS = 500;
+const MAX_WAIT_SECONDS = 25;
+
+function previewObjective(objective: string): string {
+  const flat = objective.replace(/\s+/g, " ").trim();
+  return flat.length > OBJECTIVE_PREVIEW_CHARS ? flat.slice(0, OBJECTIVE_PREVIEW_CHARS) + "..." : flat;
+}
+
+function isActive(status: SubagentMeta["status"]): boolean {
+  return status === "starting" || status === "running";
+}
+
+/** Sleeps, but returns early when the client goes away. */
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolveSleep) => {
+    if (signal?.aborted === true) {
+      resolveSleep();
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolveSleep();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolveSleep();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const WORKER_SCRIPT = resolve(MODULE_DIR, "subagentWorker.js");
@@ -226,6 +257,7 @@ export async function subagentCreateTool(args: {
       timeout_minutes: timeoutMinutes,
       created_at: Date.now(),
       exit_code: null,
+      objective_preview: previewObjective(args.objective),
     };
 
     await writeFile(promptPath, promptText, "utf-8");
@@ -233,10 +265,16 @@ export async function subagentCreateTool(args: {
     await writeFile(stderrPath, "", "utf-8");
     await writeMetaAtomic(metaPath, meta);
 
+    // CHILD_ENV strips every MCP_* variable, so the ones the worker needs are added back.
+    const workerEnv: NodeJS.ProcessEnv = { ...CHILD_ENV, MCP_CLAUDE_BIN: claudeBin };
+    const notify = process.env.MCP_NOTIFY?.trim();
+    if (notify !== undefined && notify !== "") workerEnv.MCP_NOTIFY = notify;
+    const webhook = process.env.MCP_NOTIFY_WEBHOOK_URL?.trim();
+    if (webhook !== undefined && webhook !== "") workerEnv.MCP_NOTIFY_WEBHOOK_URL = webhook;
+
     const worker = spawn(process.execPath, [WORKER_SCRIPT, taskDir], {
       cwd: process.cwd(),
-      // CHILD_ENV strips every MCP_* variable; the worker needs this one to find the CLI.
-      env: { ...CHILD_ENV, MCP_CLAUDE_BIN: claudeBin },
+      env: workerEnv,
       detached: true,
       windowsHide: true,
       stdio: "ignore",
@@ -272,11 +310,15 @@ export async function subagentCreateTool(args: {
   }
 }
 
-export async function subagentCheckTool(args: {
-  task_id?: string;
-  limit?: number;
-  id?: string;
-}): Promise<ToolResult> {
+export async function subagentCheckTool(
+  args: {
+    task_id?: string;
+    limit?: number;
+    wait_seconds?: number;
+    id?: string;
+  },
+  signal?: AbortSignal,
+): Promise<ToolResult> {
   try {
     // If task_id is omitted, return a summary list of recent subagent tasks
     if (!args.task_id || args.task_id.trim() === "") {
@@ -306,9 +348,18 @@ export async function subagentCheckTool(args: {
     }
 
     const taskDir = join(tasksRootDir(), taskId);
-    const meta = await readAndReconcileMeta(taskDir);
+    let meta = await readAndReconcileMeta(taskDir);
     if (!meta) {
       return fail("not_found", `Unknown subagent task_id: ${taskId}`);
+    }
+
+    // Long poll: re-read the task until it reaches a terminal state or the window ends.
+    const waitSeconds = Math.min(Math.max(args.wait_seconds ?? 0, 0), MAX_WAIT_SECONDS);
+    const deadline = Date.now() + waitSeconds * 1000;
+    while (isActive(meta.status) && Date.now() < deadline && signal?.aborted !== true) {
+      await sleep(WAIT_POLL_MS, signal);
+      const next = await readAndReconcileMeta(taskDir);
+      if (next !== null) meta = next;
     }
 
     const stdoutPath = join(taskDir, "stdout.log");
@@ -335,19 +386,18 @@ export async function subagentCheckTool(args: {
       });
     }
 
-    let gitSummary: string | null = null;
-    if (meta.mode === "implement" && existsSync(meta.cwd)) {
-      gitSummary = await new Promise<string | null>((resolveGit) => {
-        const g = spawn("git", ["status", "--short"], {
-          cwd: meta.cwd,
-          env: CHILD_ENV,
-          windowsHide: true,
-        });
-        let out = "";
-        g.stdout.on("data", (d: Buffer) => (out += d.toString("utf-8")));
-        g.on("error", () => resolveGit(null));
-        g.on("close", (code) => resolveGit(code === 0 ? out.trim() || "(clean)" : null));
-      });
+    // The worker captures this when the task ends; older tasks without it are read now.
+    let gitStatus: string | null = null;
+    let gitDiffStat: string | null = null;
+    if (meta.mode === "implement") {
+      if (meta.git_status !== undefined || meta.git_diff_stat !== undefined) {
+        gitStatus = meta.git_status ?? null;
+        gitDiffStat = meta.git_diff_stat ?? null;
+      } else if (existsSync(meta.cwd)) {
+        const summary = await collectGitSummary(meta.cwd);
+        gitStatus = summary.status;
+        gitDiffStat = summary.diffStat;
+      }
     }
 
     const truncated = stdout.length > MAX_RETURN_CHARS;
@@ -361,7 +411,8 @@ export async function subagentCheckTool(args: {
         effort: meta.effort,
         exit_code: meta.exit_code,
         elapsed_seconds: elapsedSec,
-        git_status: gitSummary,
+        git_status: gitStatus,
+        git_diff_stat: gitDiffStat,
         output_file: toPosix(stdoutPath),
         result: truncated
           ? stdout.slice(0, MAX_RETURN_CHARS) +

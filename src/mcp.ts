@@ -97,10 +97,14 @@ const TOOL_DESCRIPTION = [
   "工作目录：" + config.defaultCwd + (config.lockCwd ? "（cwd 参数只能指向它或它的子目录）" : "") + "。",
   "不要运行常驻、等待输入或需要 [Y/N] 确认的命令（例如 ping -t、交互式脚本）：超过 timeout_ms（默认 " +
     config.defaultTimeoutMs +
-    " 毫秒）会杀掉整个进程树并返回超时。",
-  "输出会截断：每路最多 " +
+    " 毫秒）会杀掉整个进程树并返回超时，被杀掉的也包括它启动的后台进程。",
+  "预计会跑很久的命令（构建、全量测试、下载、启动服务或 watcher）不要用默认超时碰运气：",
+  "要么显式传更大的 timeout_ms（最大 " +
+    config.maxTimeoutMs +
+    " 毫秒），要么用 start_process 放到后台（立刻返回 task_id），再用 read_process_output 读输出、stop_process 结束。",
+  "输出会截断：每路最多保留 " +
     config.maxOutputBytes +
-    " 字节。请主动缩小输出，例如 Select-Object -First 20、Out-String -Width 200，避免 Get-ChildItem -Recurse 这类大输出。",
+    " 字节（保留头部和尾部，中间丢弃并标注丢了多少）。请主动缩小输出，例如 Select-Object -First 20、Out-String -Width 200，避免 Get-ChildItem -Recurse 这类大输出。",
   "单条命令最长 " + MAX_COMMAND_CHARS + " 字符（Windows 命令行长度上限）；更长的脚本请分步执行，或写成文件再运行。",
   "会话 id：每个对话开始时先调用 get_id，之后每次调用都带上它返回的 id。",
   "破坏性命令（删除、格式化、关机或重启、结束进程或服务、git reset --hard 等）不会直接执行：",
@@ -114,7 +118,8 @@ const INSTRUCTIONS = [
   "环境是 pwsh 非交互模式，工作目录是 " + config.defaultCwd + "。",
   "每个对话开始时先调用 get_id 拿到会话 id，之后每次调用其他工具都把这个 id 放进 id 参数，这样调用才能归属到具体对话。",
   "读写文件优先用 read_file、grep、glob、list_directory、write_file 和 apply_patch，不要为了同样的事拼 PowerShell 命令；看仓库状态用 git_inspect，看环境用 get_workspace_info，看图片用 read_image。",
-  "优先执行只读、输出精简的命令；不要用 run_powershell 运行常驻或交互式命令，常驻命令用 start_process 启动，再用 read_process_output 读输出、stop_process 结束。",
+  "优先执行只读、输出精简的命令；不要用 run_powershell 运行常驻或交互式命令。",
+  "预计超过 timeout_ms 的命令（构建、全量测试、下载、启动服务或 watcher）用 start_process 放到后台，再用 read_process_output 读输出、stop_process 结束；或者给 run_powershell 显式传更大的 timeout_ms。",
   "涉及删除、格式化、关机、结束进程等破坏性操作时，工具会等用户在命令行输入 yes，或在确认页批准；用户拒绝时不要重试或绕过。",
 ].join("\n");
 
@@ -508,7 +513,7 @@ export function createMcpServer(): McpServer {
     {
       title: "Start background process",
       description:
-        "Start a long-running PowerShell command in the background and return a task_id. Use it for servers, watchers and builds that would hit the run_powershell timeout; for a command that finishes quickly keep using run_powershell. stdin is closed, so a command that waits for input fails instead of hanging. A command that matches a destructive rule is refused: run it through run_powershell so the user can confirm it. At most 8 processes run at once, and each one is killed after ttl_minutes (default 30, maximum 120). Read the output with read_process_output and end it with stop_process." +
+        "Start a PowerShell command in the background and return a task_id immediately, without waiting for it to finish. Use it for anything that can outlast the run_powershell timeout: servers, watchers, builds, full test runs, downloads. Do not start such a command with run_powershell and hope it finishes in time: a timeout kills the whole process tree, including whatever the command started. For a command that finishes quickly keep using run_powershell. stdin is closed, so a command that waits for input fails instead of hanging. A command that matches a destructive rule is refused: run it through run_powershell so the user can confirm it. At most 8 processes run at once, and each one is killed after ttl_minutes (default 30, maximum 120). Read the output with read_process_output (pass the previous next_offset to get only what is new) and end it with stop_process." +
         ID_HINT,
       inputSchema: {
         command: z
@@ -684,11 +689,20 @@ export function createMcpServer(): McpServer {
     {
       title: "Check subagent task status",
       description:
-        "Check status and retrieve output of an asynchronous subagent task started with subagent_create. Omit task_id to list recent tasks." +
+        "Check status and retrieve output of an asynchronous subagent task started with subagent_create. Omit task_id to list recent tasks. Pass wait_seconds to wait for a running task to reach a terminal state instead of returning immediately." +
         ID_HINT,
       inputSchema: {
         task_id: z.string().min(1).max(64).optional().describe("Task id returned by subagent_create. Omit to list recent tasks."),
         limit: z.number().int().min(1).max(50).optional().describe("Max tasks to return when listing (default 15)."),
+        wait_seconds: z
+          .number()
+          .int()
+          .min(0)
+          .max(25)
+          .optional()
+          .describe(
+            "Long poll: wait up to this many seconds for the task to finish, checking every 500 ms, and return as soon as it reaches a terminal state. Default 0 (return immediately). Capped at 25 to stay inside one tool call.",
+          ),
         id: ID_SCHEMA,
       },
       annotations: {
@@ -699,7 +713,7 @@ export function createMcpServer(): McpServer {
         openWorldHint: false,
       },
     },
-    async (args) => subagentCheckTool(args),
+    async (args, extra) => subagentCheckTool(args, extra.signal),
   );
 
   server.registerTool(

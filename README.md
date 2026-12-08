@@ -302,7 +302,7 @@ Node 不暴露重解析点类型，所以 Windows 的目录联接（junction）�
 
 ## 后台进程工具
 
-常驻命令（开发服务器、watcher、构建）用这三个工具，不要用 `run_powershell`（它会超时并杀掉进程树）。
+常驻命令和预计会跑很久的命令（开发服务器、watcher、构建、全量测试、下载）用这三个工具，不要用 `run_powershell` 碰运气：它到点会杀掉整棵进程树，连带命令启动的后台进程。确实要同步等结果，就给 `run_powershell` 传更大的 `timeout_ms`。
 
 ### start_process
 
@@ -407,9 +407,10 @@ prompt 从 stdin 写入，stdout / stderr 追加到任务目录，超时按 `tim
 | --- | --- | --- |
 | `task_id` | 否 | 省略时列出最近的任务；给了就必须匹配 `sa-` + 10 位小写 hex，否则 `invalid_argument` |
 | `limit` | 否 | 列表模式每页条数，默认 15，最大 50 |
+| `wait_seconds` | 否 | 长轮询：任务还在跑时最多等这么多秒（每 500ms 查一次），进终态立刻返回，窗口到了就返回当前进度。默认 0（立刻返回），上限 25。列表模式下忽略这个参数 |
 
 - **运行中**返回 `task_id`、`status`、`backend`、`mode`、`model`、`effort`、`worker_pid`、`child_pid`、`elapsed_seconds`、`stdout_bytes`、`tail_stdout`（最后 3000 字符）、`tail_stderr`（最后 1000 字符）。
-- **结束后**返回 `exit_code`、`elapsed_seconds`、`git_status`（仅 `implement`，在任务目录里跑 `git status --short`）、`output_file`、`result`（超过 16000 字符时截断并把 `truncated` 置 true，完整内容在 `output_file`）、`stderr`、`error`。
+- **结束后**返回 `exit_code`、`elapsed_seconds`、`git_status` 与 `git_diff_stat`（仅 `implement`；worker 收尾时在任务目录里跑 `git status --short` 和 `git diff --stat`，带短超时、报错忽略，所以反映的是子 Agent 离开时的树）、`output_file`、`result`（超过 16000 字符时截断并把 `truncated` 置 true，完整内容在 `output_file`）、`stderr`、`error`。
 - **列表模式**（不给 `task_id`）返回 `total`、`running`、`tasks[]`，每项有 `task_id`、`status`、`backend`、`mode`、`model`、`effort`、`cwd`、`elapsed_seconds`、`exit_code`。
 - 未知编号报 `not_found`。
 
@@ -420,6 +421,13 @@ prompt 从 stdin 写入，stdout / stderr 追加到任务目录，超时按 `tim
 | `task_id` | 是 | 要结束的编号 |
 
 运行中的任务先把 meta 写成 `cancelled`，再依次杀子进程树和 worker 进程树；已结束的任务返回 `was_running: false`。未知编号报 `not_found`。
+
+### 结束通知
+
+任务进入终态（`completed` / `failed` / `timed_out` / `cancelled`）后，worker 在写完 `meta.json` 之后发一条 Windows Toast 通知，内容是工作目录名、模式、耗时、模型和目标开头；`MCP_NOTIFY=0` 关掉。
+实现用 Windows PowerShell 5.1（`powershell.exe`）加载 WinRT 通知类型，标题和正文通过环境变量传给它，不拼进脚本；最多等 5 秒，失败静默，不影响任务结果。Toast 需要交互式桌面会话，服务以无界面方式运行时不会显示。
+配了 `MCP_NOTIFY_WEBHOOK_URL` 时再顺手 POST 一条 JSON（`task_id`、`status`、`mode`、`model`、`effort`、`cwd`、`elapsed_seconds`、`exit_code`、`error`、`objective_preview`），5 秒超时，失败静默。
+通知是给人看的：MCP 没有服务端主动推送工具结果的通道，模型仍然要靠 `subagent_check` 取结果。
 
 ### 风险（务必先读）
 
@@ -481,7 +489,7 @@ Select-String -Path logs/server.log -Pattern 'mcp request' | Select-Object -Last
    超过 `timeout_ms`（默认 30 秒）时用 `taskkill /T /F` 杀掉整个进程树并返回 `timed_out: true`，`ping -t` 这类常驻命令不会卡住通道。
 
 2. **输出截断与中文**
-   每路输出最多保留 `MCP_MAX_OUTPUT_BYTES`（默认 8192 字节），超出部分丢弃并标记 `output_truncated: true`。
+   每路输出最多保留 `MCP_MAX_OUTPUT_BYTES`（默认 8192 字节）：保留**头部和尾部**，中间丢弃并在拼接处标注丢了多少字节，结果标记 `output_truncated: true`。尾部留着是因为构建和测试的报错栈在最后。
    输出按 UTF-8 解码；不是合法 UTF-8 时按 Windows 控制台代码页解码（例如 936/GBK），所以中文和 `ipconfig` 这类原生命令的输出都能正常读。
    命令通过 `-EncodedCommand`（UTF-16LE base64）传入，命令里的引号不会影响进程启动方式。
 
@@ -549,6 +557,8 @@ Select-String -Path logs/server.log -Pattern 'mcp request' | Select-Object -Last
 | `MCP_LOG_FILE` | 空 | 追加写入的日志文件；`run-server.ps1` 会设成 `logs/server.log` |
 | `MCP_RG_PATH` | `rg` | `grep` / `glob` 使用的 ripgrep 可执行文件 |
 | `MCP_CLAUDE_BIN` | 空 | Claude Code CLI 可执行文件，subagent 工具用。Windows 上必填，且必须是原生 `claude.exe`（不能是 `claude.cmd`）；非 Windows 留空则用 PATH 里的 `claude` |
+| `MCP_NOTIFY` | `1` | `0` 时 subagent 任务结束不发桌面通知和 webhook |
+| `MCP_NOTIFY_WEBHOOK_URL` | 空 | subagent 任务结束时 POST 一条 JSON 的地址；留空不发 |
 | `MCP_DESTRUCTIVE_PATTERNS_FILE` | `config/destructive-patterns.txt` | 破坏性命令规则文件 |
 | `MCP_STATELESS` | `0`（示例 `.env` 用 `1`） | `1` 时每个请求独立处理：不发 `mcp-session-id`，`GET` / `DELETE /mcp` 返回 405，重启后旧 session id 不会 404 |
 | `MCP_SSE_RESPONSES` | `0` | `1` 时 POST 响应改用 SSE（默认 JSON） |

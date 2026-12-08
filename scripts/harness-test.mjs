@@ -1350,6 +1350,32 @@ async function workspaceInfoChecks(api, gitReady) {
   }
 }
 
+// ------------------------------------------------------------------ run_powershell output
+
+async function shellOutputChecks(api) {
+  section("run_powershell output");
+
+  const big = await api.call("run_powershell", {
+    command: "1..4000 | ForEach-Object { 'LINE-' + $_ }",
+    timeout_ms: 30000,
+  });
+  check(
+    "a long output keeps the head and the tail",
+    /output_truncated: true/.test(big.text) &&
+      /--- stdout ---\r?\nLINE-1\r?\n/.test(big.text) &&
+      /LINE-4000\r?\s*$/.test(big.text) &&
+      /\.\.\.\[truncated: \d+ bytes dropped\]\.\.\./.test(big.text),
+    big.text.slice(0, 240),
+  );
+
+  const short = await api.call("run_powershell", { command: "Write-Output small", timeout_ms: 30000 });
+  check(
+    "a short output is not marked as truncated",
+    !/output_truncated/.test(short.text) && short.text.includes("small"),
+    short.text.slice(0, 240),
+  );
+}
+
 // ------------------------------------------------------------------ subagent tools
 
 /** Only the paths that fail before a worker is started are exercised. */
@@ -1429,6 +1455,92 @@ async function subagentChecks(api) {
   );
 
   check("no subagent task directory was created", !existsSync(tasksRoot), tasksRoot);
+
+  // Long polling on fabricated task directories: no worker and no CLI are started.
+  const finishedId = "sa-1111111111";
+  const runningId = "sa-2222222222";
+  const finishedDir = join(tasksRoot, finishedId);
+  const runningDir = join(tasksRoot, runningId);
+  mkdirSync(finishedDir, { recursive: true });
+  mkdirSync(runningDir, { recursive: true });
+  const now = Date.now();
+  writeFileSync(
+    join(finishedDir, "meta.json"),
+    JSON.stringify({
+      task_id: finishedId,
+      status: "completed",
+      backend: "claude_code",
+      mode: "read_only",
+      model: "probe-model",
+      effort: "high",
+      cwd: workDir,
+      timeout_minutes: 15,
+      created_at: now - 10_000,
+      finished_at: now - 1_000,
+      exit_code: 0,
+    }),
+  );
+  writeFileSync(join(finishedDir, "stdout.log"), "done\n");
+  writeFileSync(
+    join(runningDir, "meta.json"),
+    JSON.stringify({
+      task_id: runningId,
+      status: "running",
+      backend: "claude_code",
+      mode: "read_only",
+      model: "probe-model",
+      effort: "high",
+      cwd: workDir,
+      timeout_minutes: 15,
+      created_at: now - 1_000,
+      worker_pid: process.pid,
+      child_pid: process.pid,
+      exit_code: null,
+    }),
+  );
+  writeFileSync(join(runningDir, "stdout.log"), "working\n");
+
+  const startedFinished = Date.now();
+  const waitedFinished = await api.call("subagent_check", { task_id: finishedId, wait_seconds: 5 });
+  const finishedMs = Date.now() - startedFinished;
+  check(
+    "subagent_check with wait_seconds returns a finished task at once",
+    waitedFinished.payload?.success === true &&
+      data(waitedFinished).status === "completed" &&
+      data(waitedFinished).result === "done\n" &&
+      finishedMs < 3_000,
+    waitedFinished.text.slice(0, 240) + " (" + finishedMs + " ms)",
+  );
+
+  const startedRunning = Date.now();
+  const waitedRunning = await api.call("subagent_check", { task_id: runningId, wait_seconds: 2 });
+  const runningMs = Date.now() - startedRunning;
+  check(
+    "subagent_check with wait_seconds waits and then returns the running task",
+    waitedRunning.payload?.success === true &&
+      data(waitedRunning).status === "running" &&
+      runningMs >= 1_500 &&
+      runningMs < 6_000,
+    waitedRunning.text.slice(0, 240) + " (" + runningMs + " ms)",
+  );
+
+  const startedUnknown = Date.now();
+  const waitedUnknown = await api.call("subagent_check", { task_id: "sa-3333333333", wait_seconds: 5 });
+  const unknownMs = Date.now() - startedUnknown;
+  check(
+    "subagent_check with wait_seconds does not wait for an unknown task",
+    waitedUnknown.isError && errCode(waitedUnknown) === "not_found" && unknownMs < 3_000,
+    waitedUnknown.text.slice(0, 240) + " (" + unknownMs + " ms)",
+  );
+
+  const listWithWait = await api.call("subagent_check", { wait_seconds: 5 });
+  check(
+    "subagent_check ignores wait_seconds when listing",
+    listWithWait.payload?.success === true && data(listWithWait).total === 2,
+    listWithWait.text.slice(0, 240),
+  );
+
+  rmSync(tasksRoot, { recursive: true, force: true });
 }
 
 // ------------------------------------------------------------------ read_image
@@ -1790,6 +1902,7 @@ try {
     await runSection("background processes", () => processChecks(api));
     await runSection("workspace info", () => workspaceInfoChecks(api, gitReady));
     await runSection("subagent tools", () => subagentChecks(api));
+    await runSection("run_powershell output", () => shellOutputChecks(api));
     await runSection("read_image", () => readImageChecks(api, imageReady));
     await runSection("conversation ids", () => conversationChecks(api, state, child));
     await runSection("diagnostics", () => diagnosticsChecks(state, base));

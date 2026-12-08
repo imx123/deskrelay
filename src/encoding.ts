@@ -62,17 +62,25 @@ export function detectConsoleEncoding(): Promise<string | undefined> {
   return consoleEncoding;
 }
 
-/** UTF-8 when the bytes are valid UTF-8, otherwise the console code page. */
-export async function decodeOutput(buffer: Buffer, truncated: boolean): Promise<string> {
+/**
+ * UTF-8 when the bytes are valid UTF-8, otherwise the console code page. cutAt says
+ * which end a byte-limit cut sliced a multi-byte sequence at, so those bytes can be
+ * skipped instead of failing the whole decode.
+ */
+export async function decodeOutput(
+  buffer: Buffer,
+  truncated: boolean,
+  cutAt: "end" | "start" = "end",
+): Promise<string> {
   if (buffer.length === 0) return "";
 
   const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
-  // A byte-limit cut can slice a multi-byte sequence in half, so retry without the tail.
   for (let drop = 0; drop <= (truncated ? 3 : 0); drop += 1) {
-    const end = buffer.length - drop;
-    if (end <= 0) break;
+    const start = cutAt === "start" ? drop : 0;
+    const end = cutAt === "start" ? buffer.length : buffer.length - drop;
+    if (end <= start) break;
     try {
-      return strictUtf8.decode(buffer.subarray(0, end));
+      return strictUtf8.decode(buffer.subarray(start, end));
     } catch {
       /* not UTF-8 */
     }

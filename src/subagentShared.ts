@@ -1,6 +1,8 @@
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { CHILD_ENV, killTree } from "./childProcess.js";
 
 /**
  * Helpers shared by the subagent tool (server process) and the detached worker.
@@ -117,4 +119,58 @@ export function listConfiguredModels(env: NodeJS.ProcessEnv = process.env): stri
   }
 
   return [...models];
+}
+
+const GIT_SUMMARY_MAX_CHARS = 4_000;
+
+/** One read-only git command; null when it fails, times out or the directory is not a repository. */
+function runGitQuiet(args: string[], cwd: string, emptyLabel: string, timeoutMs: number): Promise<string | null> {
+  return new Promise((resolveGit) => {
+    const child = spawn("git", args, {
+      cwd,
+      // GIT_OPTIONAL_LOCKS=0 keeps git from refreshing or writing the user's index.
+      env: { ...CHILD_ENV, GIT_OPTIONAL_LOCKS: "0" },
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    let out = "";
+    let settled = false;
+    const settle = (value: string | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveGit(value);
+    };
+    const timer = setTimeout(() => {
+      killTree(child);
+      settle(null);
+    }, timeoutMs);
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (out.length < GIT_SUMMARY_MAX_CHARS) out += chunk.toString("utf8");
+    });
+    child.on("error", () => settle(null));
+    child.on("close", (code) => settle(code === 0 ? out.trim() || emptyLabel : null));
+  });
+}
+
+export interface GitSummary {
+  status: string | null;
+  diffStat: string | null;
+}
+
+/**
+ * Short status and diffstat of the working tree a subagent worked in, for the result
+ * of a finished task. Read-only, bounded and never throws: a missing git, a directory
+ * that is not a repository or a slow repository simply yields nulls.
+ */
+export async function collectGitSummary(cwd: string, timeoutMs = 4_000): Promise<GitSummary> {
+  try {
+    const [status, diffStat] = await Promise.all([
+      runGitQuiet(["status", "--short"], cwd, "(clean)", timeoutMs),
+      runGitQuiet(["diff", "--stat"], cwd, "(no unstaged changes)", timeoutMs),
+    ]);
+    return { status, diffStat };
+  } catch {
+    return { status: null, diffStat: null };
+  }
 }

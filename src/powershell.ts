@@ -28,32 +28,76 @@ const ANSI_PATTERN = /\u001B(?:[@-Z\\-_]|\[[0-?]*[ -\/]*[@-~]|\][^\u0007]*(?:\u0
 export const stripAnsi = (text: string): string => text.replace(ANSI_PATTERN, "");
 
 
-class BoundedBuffer {
-  private readonly chunks: Buffer[] = [];
-  private bytes = 0;
-  truncated = false;
+interface BufferParts {
+  head: Buffer;
+  tail: Buffer;
+  dropped: number;
+  truncated: boolean;
+}
 
-  constructor(private readonly limit: number) {}
+/**
+ * Keeps the first and the last bytes of a stream and drops the middle. The head shows
+ * what the command was doing and the tail is where build and test failures are
+ * printed, which a head-only cut throws away.
+ */
+class BoundedBuffer {
+  private readonly head: Buffer[] = [];
+  private readonly tail: Buffer[] = [];
+  private headBytes = 0;
+  private tailBytes = 0;
+  private seen = 0;
+  private readonly headLimit: number;
+  private readonly tailLimit: number;
+
+  constructor(limit: number) {
+    this.tailLimit = Math.floor(limit / 2);
+    this.headLimit = limit - this.tailLimit;
+  }
+
+  get truncated(): boolean {
+    return this.seen > this.headBytes + this.tailBytes;
+  }
 
   push(chunk: Buffer): void {
-    if (this.bytes >= this.limit) {
-      this.truncated = true;
-      return;
+    this.seen += chunk.length;
+    let rest = chunk;
+    if (this.headBytes < this.headLimit) {
+      const take = Math.min(rest.length, this.headLimit - this.headBytes);
+      this.head.push(rest.subarray(0, take));
+      this.headBytes += take;
+      rest = rest.subarray(take);
     }
-    const remaining = this.limit - this.bytes;
-    if (chunk.length > remaining) {
-      this.chunks.push(chunk.subarray(0, remaining));
-      this.bytes = this.limit;
-      this.truncated = true;
-      return;
+    if (rest.length === 0 || this.tailLimit === 0) return;
+
+    this.tail.push(rest);
+    this.tailBytes += rest.length;
+    while (this.tail.length > 1 && this.tailBytes - this.tail[0].length >= this.tailLimit) {
+      this.tailBytes -= (this.tail.shift() as Buffer).length;
     }
-    this.chunks.push(chunk);
-    this.bytes += chunk.length;
+    const overflow = this.tailBytes - this.tailLimit;
+    if (overflow > 0) {
+      this.tail[0] = this.tail[0].subarray(overflow);
+      this.tailBytes -= overflow;
+    }
   }
 
-  toBuffer(): Buffer {
-    return Buffer.concat(this.chunks);
+  parts(): BufferParts {
+    const head = Buffer.concat(this.head);
+    const tail = Buffer.concat(this.tail);
+    return {
+      head,
+      tail,
+      dropped: Math.max(0, this.seen - head.length - tail.length),
+      truncated: this.truncated,
+    };
   }
+}
+
+async function decodeParts(parts: BufferParts): Promise<string> {
+  if (!parts.truncated) return decodeOutput(Buffer.concat([parts.head, parts.tail]), false);
+  const head = await decodeOutput(parts.head, true, "end");
+  const tail = await decodeOutput(parts.tail, true, "start");
+  return head + "\n...[truncated: " + parts.dropped + " bytes dropped]...\n" + tail;
 }
 
 
@@ -121,15 +165,12 @@ export async function runPowerShell(options: PowerShellRunOptions): Promise<Powe
       if (forceTimer !== undefined) clearTimeout(forceTimer);
 
       const durationMs = Date.now() - startedAt;
-      const outBuffer = stdout.toBuffer();
-      const errBuffer = stderr.toBuffer();
-      let outText = outBuffer.toString("utf8");
-      let errText = errBuffer.toString("utf8");
+      const outParts = stdout.parts();
+      const errParts = stderr.parts();
+      let outText = Buffer.concat([outParts.head, outParts.tail]).toString("utf8");
+      let errText = Buffer.concat([errParts.head, errParts.tail]).toString("utf8");
       try {
-        [outText, errText] = await Promise.all([
-          decodeOutput(outBuffer, stdout.truncated),
-          decodeOutput(errBuffer, stderr.truncated),
-        ]);
+        [outText, errText] = await Promise.all([decodeParts(outParts), decodeParts(errParts)]);
       } catch {
         /* keep the lossy UTF-8 text */
       }
