@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CHILD_ENV } from "./childProcess.js";
@@ -23,6 +23,11 @@ const MAX_RETURN_CHARS = 16_000;
 const OBJECTIVE_PREVIEW_CHARS = 120;
 const WAIT_POLL_MS = 500;
 const MAX_WAIT_SECONDS = 25;
+
+/** Task directories kept on disk; the oldest finished ones beyond this are removed. */
+const MAX_KEPT_TASKS = 50;
+/** A directory without a readable meta.json is only removed once it is this old. */
+const ORPHAN_GRACE_MS = 60_000;
 
 function previewObjective(objective: string): string {
   const flat = objective.replace(/\s+/g, " ").trim();
@@ -138,6 +143,77 @@ async function listAllMetas(): Promise<SubagentMeta[]> {
   }
   metas.sort((a, b) => b.created_at - a.created_at);
   return metas;
+}
+
+interface PruneCandidate {
+  path: string;
+  createdAt: number;
+  removable: boolean;
+}
+
+/**
+ * Reads just enough of a task directory to know when it was created and whether it may
+ * be removed. A directory whose meta.json cannot be read counts as junk, but only after
+ * ORPHAN_GRACE_MS, so one that is still being created is left alone.
+ */
+async function readPruneCandidate(root: string, name: string): Promise<PruneCandidate | null> {
+  const path = join(root, name);
+  try {
+    const meta = JSON.parse(await readFile(join(path, "meta.json"), "utf-8")) as SubagentMeta;
+    const createdAt = typeof meta.created_at === "number" ? meta.created_at : 0;
+    return { path, createdAt, removable: !isActive(meta.status) };
+  } catch {
+    try {
+      const info = await stat(path);
+      return { path, createdAt: info.mtimeMs, removable: Date.now() - info.mtimeMs > ORPHAN_GRACE_MS };
+    } catch {
+      return null;
+    }
+  }
+}
+
+/**
+ * Keeps at most MAX_KEPT_TASKS task directories on disk: once the count is over the cap,
+ * the oldest finished tasks are removed until it is not. Running tasks are never removed,
+ * and a directory that cannot be removed is not an error, the next call tries again.
+ * Returns how many directories were removed.
+ */
+export async function pruneOldTasks(root: string = tasksRootDir()): Promise<number> {
+  try {
+    if (!existsSync(root)) return 0;
+    const entries = await readdir(root, { withFileTypes: true });
+    const names = entries
+      .filter((entry) => entry.isDirectory() && entry.name.startsWith("sa-"))
+      .map((entry) => entry.name);
+    let total = names.length;
+    if (total <= MAX_KEPT_TASKS) return 0;
+
+    const candidates: PruneCandidate[] = [];
+    for (const name of names) {
+      const candidate = await readPruneCandidate(root, name);
+      if (candidate !== null) candidates.push(candidate);
+    }
+    candidates.sort((a, b) => a.createdAt - b.createdAt);
+
+    let removed = 0;
+    for (const candidate of candidates) {
+      if (total <= MAX_KEPT_TASKS) break;
+      if (!candidate.removable) continue;
+      try {
+        await rm(candidate.path, { recursive: true, force: true });
+        total -= 1;
+        removed += 1;
+      } catch {
+        /* still locked or already gone; the next call tries again */
+      }
+    }
+    if (removed > 0) {
+      log("info", "subagent: removed " + removed + " old task dir(s), " + total + " left in " + root);
+    }
+    return removed;
+  } catch {
+    return 0;
+  }
 }
 
 function buildPrompt(args: {
@@ -286,6 +362,9 @@ export async function subagentCreateTool(args: {
     }
 
     worker.unref();
+
+    // Keep the task directory count bounded; the new task is running, so it is never a candidate.
+    await pruneOldTasks();
 
     log(
       "info",

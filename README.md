@@ -22,7 +22,7 @@
 | 传输 | MCP Streamable HTTP，**无状态**（`.env` 里 `MCP_STATELESS=1`；每个请求独立处理，不发 `mcp-session-id`） |
 | 鉴权 | OAuth 2.1 授权码 + PKCE（S256，带刷新令牌、撤销端点、动态客户端注册）+ 静态 Bearer Token |
 | 后台委派 | Claude Code CLI（`claude_code`），detached worker，状态落盘到 `logs/subagent-tasks/` |
-| 自检 | `node scripts/harness-test.mjs`：158 项全通过（临时实例 + 夹具目录，不动真实项目，不启动真实委派） |
+| 自检 | `node scripts/harness-test.mjs`：162 项全通过（临时实例 + 夹具目录，不动真实项目，不启动真实委派） |
 
 ## 环境要求
 
@@ -393,7 +393,7 @@ worker 启动后先读 `meta.json` 和 `prompt.txt`：没有 model、model 非�
 --strict-mcp-config --disable-slash-commands --add-dir <cwd>
 ```
 
-prompt 从 stdin 写入，stdout / stderr 追加到任务目录，超时按 `timeout_minutes` 杀进程树。`meta.json` 用"写临时文件再 rename"原子更新。
+prompt 从 stdin 写入，stdout / stderr 追加到任务目录，超时按 `timeout_minutes` 杀进程树。`meta.json` 用"写临时文件再 rename"原子更新。磁盘上最多保留 50 个任务目录：每次 `subagent_create` 成功后如果超过 50 个，就按创建时间从早到晚删掉已结束的任务目录（`starting` / `running` 的不删），所以列表模式给 `limit: 50` 就能看到全部。
 读取时会**对账**：状态还是 `starting` / `running`、worker 和子进程两个 pid 都已不存在、且任务创建超过 5 秒，就改写成 `failed`（"Worker process exited unexpectedly before updating status."），所以 worker 崩掉不会永远停在 running。
 
 **模型列表从哪来**：`subagent_create` 只读扫描 Claude Code 的用户级和项目级配置（`~/.claude/settings.json`、`settings.local.json`、`<项目>/.claude/` 下同名文件）里的 `model` 字段、`env` 里的 `ANTHROPIC_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL` / `ANTHROPIC_DEFAULT_*_MODEL` / `CLAUDE_CODE_SUBAGENT_MODEL`、`modelSettings` 的键，再加上进程环境里的同名变量；`*_MODEL_NAME`（显示名）不算，大小写去重，只保留通过白名单的 id。不执行任何东西，也不读凭据。
@@ -464,7 +464,7 @@ Select-String -Path logs/server.log -Pattern 'mcp request' | Select-Object -Last
 
 ## 已知限制
 
-- **自检与真实调用**：本地协议层自检 158 项全通过（`scripts/harness-test.mjs`），覆盖文件、Git、后台进程、工作区、图片和 subagent 工具的注册与参数校验，不启动真实委派。真实委派已人工跑过多次；Gemini 侧实际调用过哪些工具，以 `logs/server.log` 里的 `mcp request` 行为准。
+- **自检与真实调用**：本地协议层自检 162 项全通过（`scripts/harness-test.mjs`），覆盖文件、Git、后台进程、工作区、图片和 subagent 工具的注册与参数校验，不启动真实委派。真实委派已人工跑过多次；Gemini 侧实际调用过哪些工具，以 `logs/server.log` 里的 `mcp request` 行为准。
 - `update_plan` 按要求**没有实现**；后台进程工具已按 Gemini 方案实现为 `start_process` / `read_process_output` / `stop_process`。
 - `write_file` 覆盖已有文件**不弹人工确认**，只有 `overwrite: true` 这道开关；走人工确认的是 `apply_patch` 的删除和移动。
 - `write_file` 的 `content` 受请求体上限 `MCP_MAX_BODY_BYTES`（默认 1 MiB）约束，超出时是 HTTP 413，不是工具错误。

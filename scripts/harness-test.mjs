@@ -5,9 +5,10 @@
 // project is read or written. No check starts a real delegation.
 //   node scripts/harness-test.mjs
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { pathToFileURL } from "node:url";
 
 const envFile = resolve(process.cwd(), ".env");
 if (existsSync(envFile)) process.loadEnvFile(envFile);
@@ -1350,6 +1351,83 @@ async function workspaceInfoChecks(api, gitReady) {
   }
 }
 
+// ------------------------------------------------------------------ subagent retention
+
+/** Builds task directories on disk and prunes them with the built tool module. */
+async function retentionChecks() {
+  section("subagent retention");
+
+  const root = join(fixture, "prune-tasks");
+  rmSync(root, { recursive: true, force: true });
+
+  const base = Date.now() - 3_600_000;
+  const meta = (id, status, createdAt) => ({
+    task_id: id,
+    status,
+    backend: "claude_code",
+    mode: "read_only",
+    model: "test-model",
+    effort: "low",
+    cwd: fixture,
+    timeout_minutes: 1,
+    created_at: createdAt,
+    exit_code: null,
+  });
+  const write = (id, status, createdAt) => {
+    const dir = join(root, id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "meta.json"), JSON.stringify(meta(id, status, createdAt)), "utf8");
+  };
+
+  // 50 finished tasks, oldest first, then two that are still running.
+  for (let index = 0; index < 50; index += 1) {
+    write("sa-finished" + String(index).padStart(2, "0"), "completed", base + index * 1000);
+  }
+  write("sa-running-a", "running", base + 100_000);
+  write("sa-running-b", "starting", base + 101_000);
+
+  // Two directories without meta.json: one just created, one left behind long ago.
+  mkdirSync(join(root, "sa-orphan-fresh"), { recursive: true });
+  const stale = join(root, "sa-orphan-stale");
+  mkdirSync(stale, { recursive: true });
+  const longAgo = new Date(Date.now() - 7_200_000);
+  utimesSync(stale, longAgo, longAgo);
+
+  const mod = await import(pathToFileURL(join(process.cwd(), "dist", "subagentTool.js")).href);
+  const first = await mod.pruneOldTasks(root);
+  const second = await mod.pruneOldTasks(root);
+
+  const left = readdirSync(root).filter((name) => name.startsWith("sa-"));
+  const has = (name) => existsSync(join(root, name));
+
+  check(
+    "retention keeps 50 task directories",
+    left.length === 50 && first === 4,
+    "left=" + left.length + " removed=" + first,
+  );
+  check(
+    "the oldest finished tasks are the ones removed",
+    !has("sa-orphan-stale") &&
+      !has("sa-finished00") &&
+      !has("sa-finished01") &&
+      !has("sa-finished02") &&
+      has("sa-finished03"),
+    left.slice(0, 6).join(","),
+  );
+  check(
+    "running tasks and a directory still being created are kept",
+    has("sa-running-a") && has("sa-running-b") && has("sa-orphan-fresh"),
+    "running=" + has("sa-running-a") + " starting=" + has("sa-running-b") + " fresh=" + has("sa-orphan-fresh"),
+  );
+  check(
+    "a second prune with 50 directories removes nothing",
+    second === 0 && readdirSync(root).length === 50,
+    "second=" + second,
+  );
+
+  rmSync(root, { recursive: true, force: true });
+}
+
 // ------------------------------------------------------------------ run_powershell output
 
 async function shellOutputChecks(api) {
@@ -1902,6 +1980,7 @@ try {
     await runSection("background processes", () => processChecks(api));
     await runSection("workspace info", () => workspaceInfoChecks(api, gitReady));
     await runSection("subagent tools", () => subagentChecks(api));
+    await runSection("subagent retention", () => retentionChecks());
     await runSection("run_powershell output", () => shellOutputChecks(api));
     await runSection("read_image", () => readImageChecks(api, imageReady));
     await runSection("conversation ids", () => conversationChecks(api, state, child));
