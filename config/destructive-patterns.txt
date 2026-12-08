@@ -1,0 +1,30 @@
+# 破坏性命令规则：每行一条正则，匹配前会先把命令转小写、去掉引号和反引号、合并空白。
+# 修改后需要重启服务。删除本文件则回退到代码里的内置规则。
+# 这是护栏，不是沙箱：混淆过的命令可能绕过，命中后必须由用户在确认页输入口令批准。
+
+# 删除
+remove-item|\bri\b|\brm\b|\bdel\b|\berase\b|\brd\b|\brmdir\b
+clear-content|clear-item|clear-recyclebin|clear-disk|clear-eventlog
+
+# 磁盘与分区
+format-volume|format-disk|format\.com|format\.exe
+remove-partition|remove-volume|initialize-disk|remove-physicaldisk|diskpart
+
+# 关机、重启、结束进程或服务
+stop-computer|restart-computer|\bshutdown\b|\blogoff\b
+stop-process|taskkill|stop-service|restart-service
+
+# 注册表、账户与服务对象
+remove-itemproperty|remove-variable|remove-psdrive|remove-service|remove-localuser|remove-localgroup|remove-aduser|remove-adgroup
+reg(\.exe)?\s+delete
+
+# git 丢弃改动或强推
+git\s+reset\s+--hard|git\s+clean\s+-[a-z]*f|git\s+push\b.*(--force|-f)\b|git\s+checkout\s+--\s+\.|git\s+restore\s+--staged\s+\.
+
+# 数据库
+drop\s+table|drop\s+database|truncate\s+table|delete\s+from
+
+# 卸载与系统设置
+uninstall-[a-z]+|winget\s+uninstall|choco\s+uninstall|npm\s+uninstall|pip\s+uninstall
+set-executionpolicy|disable-netadapter|remove-netadapter|remove-netfirewallrule
+cipher\s+\/w

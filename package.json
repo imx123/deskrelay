@@ -1,0 +1,28 @@
+{
+  "name": "tailscale-powershell-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "description": "MCP server exposing a PowerShell interface over Tailscale Funnel, protected by a static bearer token",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prestart": "npm run build",
+    "start": "node dist/server.js",
+    "gen-token": "node scripts/gen-token.mjs",
+    "oauth-client": "node scripts/oauth-client.mjs",
+    "smoke-test": "node scripts/smoke-test.mjs",
+    "harness-test": "node scripts/harness-test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}
