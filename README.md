@@ -22,7 +22,7 @@
 | 传输 | MCP Streamable HTTP，**无状态**（`.env` 里 `MCP_STATELESS=1`；每个请求独立处理，不发 `mcp-session-id`） |
 | 鉴权 | OAuth 2.1 授权码 + PKCE（S256，带刷新令牌、撤销端点、动态客户端注册）+ 静态 Bearer Token |
 | 后台委派 | Claude Code CLI（`claude_code`），detached worker，状态落盘到 `logs/subagent-tasks/` |
-| 自检 | `node scripts/harness-test.mjs`：152 项全通过（临时实例 + 夹具目录，不动真实项目，不启动真实委派） |
+| 自检 | `node scripts/harness-test.mjs`：158 项全通过（临时实例 + 夹具目录，不动真实项目，不启动真实委派） |
 
 ## 环境要求
 
@@ -399,7 +399,7 @@ prompt 从 stdin 写入，stdout / stderr 追加到任务目录，超时按 `tim
 **模型列表从哪来**：`subagent_create` 只读扫描 Claude Code 的用户级和项目级配置（`~/.claude/settings.json`、`settings.local.json`、`<项目>/.claude/` 下同名文件）里的 `model` 字段、`env` 里的 `ANTHROPIC_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL` / `ANTHROPIC_DEFAULT_*_MODEL` / `CLAUDE_CODE_SUBAGENT_MODEL`、`modelSettings` 的键，再加上进程环境里的同名变量；`*_MODEL_NAME`（显示名）不算，大小写去重，只保留通过白名单的 id。不执行任何东西，也不读凭据。
 列表内容取决于部署机器上 Claude Code 的配置，形如 `<model-id>[1M]`、`<model-id>`。
 
-**1M 后缀**：worker 按 `model` 是否带 `[1M]`（忽略大小写）给子进程设 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`：带后缀 `1000000`，否则 `200000`。
+**1M 后缀**：worker 按 `model` 是否带 `[1M]`（忽略大小写）给子进程设 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`：带后缀 `1000000`，否则 `200000`。后缀本身对自定义 id 没有语义：Claude Code 只对自家 `sonnet` / `opus` / `fable` 别名解释 `[1m]`，实测结论见下文"风险"一节。
 
 ### subagent_check
 
@@ -432,8 +432,8 @@ prompt 从 stdin 写入，stdout / stderr 追加到任务目录，超时按 `tim
 ### 风险（务必先读）
 
 - **`implement` 模式绕过本服务的破坏性命令确认**：worker 以 `--permission-mode acceptEdits` 加 `Bash` 启动，可以改文件、跑 shell 命令，但不会经过 `config/destructive-patterns.txt` 匹配和窗口输入 `yes` 那条通道。服务经 Funnel 公网可达，拿到令牌的人就能触发它。`read_only` 模式没有这个问题。
-- **每次委派都消耗 Claude 额度**，自检不启动 CLI：`scripts/harness-test.mjs` 只验证工具注册、参数校验、`not_found`、`model_required`、带 shell 元字符的 model 被拒、不建任务目录。真实委派目前只人工跑过两次（`read_only` 完成、exit 0；`implement` 跑到 1200 秒超时）。
-- **带 `[1M]` 后缀的 model id 还没有用真实调用验证过端点是否接受**：模型供应商文档里的 ID 通常不带后缀（上下文窗口由模型本身决定），之前真实委派发的是不带后缀的 id。后缀是 Claude Code 自己的 1M 上下文写法。
+- **每次委派都消耗 Claude 额度**，自检不启动 CLI：`scripts/harness-test.mjs` 只验证工具注册、参数校验、`not_found`、`model_required`、带 shell 元字符的 model 被拒、不建任务目录。真实委派已人工跑过多次（`read_only` 完成、exit 0；`implement` 有 248 秒完成的，也有跑到 1200 秒超时的）。
+- **带 `[1M]` 后缀的 model id 已用真实调用验证过能跑通，但后缀本身没有 1M 语义**：2026-12-08 用 `MiniMax-M4[1M]` 跑了一次 `read_only` 委派，2 秒完成、exit 0、输出正常，没有模型不存在或 400 错误。但 Claude Code 不认这个 id（stderr 记 `[claude-code:unrecognized_model]`），`[1m]` 只对它自家的 `sonnet` / `opus` / `fable` 别名有定义；CLI 里另有剥后缀的正则和 `context-1m-2025-08-07` beta 头，所以端点收到的很可能是剥掉后缀的 id，这一点没有抓包确认。真正生效的是 worker 设的 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`（本机 CLI 版本支持该变量）。`MiniMax-M3.1-Flash[1M]` 没有测。
 - **无后缀的 id 会拿到 200000 的自动压缩窗口**，与官方文档"两个模型都是 1M"不一致；模型列表里不带后缀的 id 就会这样。
 - `read_only` 用 `--permission-mode default`；`claude --help` 列出的 choices 里没有 `default`，但真实 `read_only` 委派 exit 0。
 - 工作区路径含空格不再有问题：`--add-dir` 作为 argv 数组里的一个参数传给原生二进制，不经过 cmd.exe。
@@ -464,7 +464,7 @@ Select-String -Path logs/server.log -Pattern 'mcp request' | Select-Object -Last
 
 ## 已知限制
 
-- **自检与真实调用**：本地协议层自检 152 项全通过（`scripts/harness-test.mjs`），覆盖文件、Git、后台进程、工作区、图片和 subagent 工具的注册与参数校验，不启动真实委派。真实委派只人工跑过两次；Gemini 侧实际调用过哪些工具，以 `logs/server.log` 里的 `mcp request` 行为准。
+- **自检与真实调用**：本地协议层自检 158 项全通过（`scripts/harness-test.mjs`），覆盖文件、Git、后台进程、工作区、图片和 subagent 工具的注册与参数校验，不启动真实委派。真实委派已人工跑过多次；Gemini 侧实际调用过哪些工具，以 `logs/server.log` 里的 `mcp request` 行为准。
 - `update_plan` 按要求**没有实现**；后台进程工具已按 Gemini 方案实现为 `start_process` / `read_process_output` / `stop_process`。
 - `write_file` 覆盖已有文件**不弹人工确认**，只有 `overwrite: true` 这道开关；走人工确认的是 `apply_patch` 的删除和移动。
 - `write_file` 的 `content` 受请求体上限 `MCP_MAX_BODY_BYTES`（默认 1 MiB）约束，超出时是 HTTP 413，不是工具错误。
@@ -472,7 +472,7 @@ Select-String -Path logs/server.log -Pattern 'mcp request' | Select-Object -Last
 - `start_process` 用的是和 `run_powershell` 同一份破坏性正则护栏，不是沙箱，混淆过的命令仍可能绕过。
 - `read_image` 返回的是**重新编码的 JPEG**，不是原文件字节：透明区域压成白底，EXIF 方向不处理（旋转过的手机照片可能横着），动画 GIF 只取第一帧。
 - **`.webp` 默认解不了**：System.Drawing（GDI+）自带的解码器不含 WebP，实测 `FromFile` 抛"内存不足"，工具返回 `decode_failed` 并附提示。扩展名按约定仍然接受，只有装了 WebP 编解码器的机器才能成功；换 WIC（WinRT）解码是另一条路，我还没验证过。
-- subagent 工具的风险见上文"subagent 工具"：`implement` 模式绕过破坏性确认、消耗 Claude 额度、带 `[1M]` 后缀的 model id 未经真实调用验证。
+- subagent 工具的风险见上文"subagent 工具"：`implement` 模式绕过破坏性确认、消耗 Claude 额度、带 `[1M]` 后缀的 model id 只验证过 `MiniMax-M4[1M]` 能跑通、后缀本身没有 1M 语义。
 - `git_inspect` 的 `not_a_repository` 分支在自检夹具里构造不出来（夹具在项目仓库内），只在真实服务抽检时覆盖（工作区根不是仓库时）；"仓库根在工作区外就拒绝"由自检覆盖。
 - `grep` / `glob` 依赖本机装好的 ripgrep（`MCP_RG_PATH`，默认 `rg`）；找不到时报 `rg_unavailable`。单次搜索超时 60 秒，工作区很大时请用 `path` 或 `include` 缩小范围。
 - `include` 过滤发生在结果上，ripgrep 仍会遍历并搜索那些最终被丢弃的文件（见上文）。
