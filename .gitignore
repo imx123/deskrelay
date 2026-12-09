@@ -5,3 +5,5 @@ dist/
 logs/
 state/
 .harness-fixture/
+# 本地宣传片素材，不进仓库
+promo-video*/

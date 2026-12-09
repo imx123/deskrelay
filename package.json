@@ -1,12 +1,17 @@
 {
-  "name": "tailscale-powershell-mcp",
+  "name": "deskrelay",
   "version": "1.0.0",
   "private": true,
   "license": "MIT",
+  "author": "imx123",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/imx123/deskrelay.git"
+  },
   "description": "MCP server exposing a PowerShell interface over Tailscale Funnel, protected by a static bearer token",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=20.12.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

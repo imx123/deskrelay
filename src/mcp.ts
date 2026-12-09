@@ -126,7 +126,7 @@ const INSTRUCTIONS = [
 /** A fresh server instance per session (or per request in stateless mode). */
 export function createMcpServer(): McpServer {
   const server = new McpServer(
-    { name: "tailscale-powershell-mcp", version: "1.0.0" },
+    { name: "deskrelay", version: "1.0.0" },
     { instructions: INSTRUCTIONS },
   );
 

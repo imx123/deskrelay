@@ -71,7 +71,7 @@ const TOAST_SCRIPT = [
   "  $texts.Item(0).AppendChild($template.CreateTextNode($env:SUBAGENT_TOAST_TITLE)) | Out-Null",
   "  $texts.Item(1).AppendChild($template.CreateTextNode($env:SUBAGENT_TOAST_BODY)) | Out-Null",
   "  $toast = [Windows.UI.Notifications.ToastNotification]::new($template)",
-  "  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('tailscale-powershell-mcp').Show($toast)",
+  "  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('deskrelay').Show($toast)",
   "} catch { }",
 ].join("\n");
 

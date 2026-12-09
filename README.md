@@ -1,12 +1,18 @@
-# tailscale-powershell-mcp
+# deskrelay
 
 一个本地 MCP 服务：把本机 PowerShell（pwsh）作为一个 MCP 工具暴露出去，通过 Tailscale Funnel 对外提供 HTTPS 访问。
 鉴权有两层：OAuth 2.1（给 Gemini 这类只填 Client ID / Client secret 的客户端）和静态 Bearer Token（给能自定义请求头的客户端）。
 
-> **风险提示**
-> Funnel 是公网可达的，而这个工具允许**任意 PowerShell 命令**。拿到访问令牌的人等于拿到这台机器的 shell。
-> 唯一的门是 `.env` 里的 `MCP_AUTH_TOKEN`：请用 `npm run gen-token` 生成、不要复用其他服务的密钥、泄露后立即轮换。
-> 如果你其实只需要在自己的 tailnet 内使用，把 Funnel 换成 `tailscale serve`（tailnet-only）会安全得多。
+## 先读这段：实际风险
+
+这个服务把**一台 Windows 机器的 shell** 放到了公网上。下面是它真实的安全边界，不是免责声明：
+
+- **拿到访问令牌等于拿到这台机器的 shell。** `run_powershell` 能执行任意 PowerShell 命令，也能读写工作区之外的任何路径。唯一的门是 `.env` 里的 `MCP_AUTH_TOKEN`（OAuth 授权页也用它当口令）。用 `npm run gen-token` 生成，不要复用其他服务的密钥，泄露后立刻轮换。
+- **它不是沙箱。** 工作区锁定只约束工具的 `cwd` / `path` 参数；`config/destructive-patterns.txt` 是正则护栏，只能拦住写得直白的破坏性命令，拼接或编码过的命令可以绕过。真正兜底的是鉴权和人工确认。
+- **subagent 的 `implement` 模式绕过破坏性命令确认**，而且每次委派都消耗 Claude 额度。`read_only` 模式没有这个问题。
+- **Funnel 是公网可达的**：请求经 Tailscale 的中继服务器转发，TLS 在本机终止。如果只有你自己的设备需要访问，把 Funnel 换成 `tailscale serve`（仅 tailnet 内可达）会安全得多，见下文“配置 Tailscale Funnel”。
+- **只支持 Windows**：pwsh、`taskkill`、System.Drawing 图片处理、WinRT 桌面通知都是 Windows 专有路径，Linux / macOS 上没有验证过。
+- **个人项目**：MIT 许可、无担保、不承诺支持，也没有 CI。安全问题请不要在公开 issue 里贴可直接利用的细节，见“许可与安全上报”。
 
 ## 现状
 
@@ -26,7 +32,7 @@
 
 ## 环境要求
 
-- **Node.js 20+**（`.env` 的自动加载用的是 `process.loadEnvFile`，实际需要 20.12 以上；本项目在 Node 26 上验证）
+- **Node.js 20.12+**（`.env` 的自动加载用的是 `process.loadEnvFile`；本项目在 Node 26 上验证）
 - **PowerShell 7**（`pwsh`；执行器用它起非交互进程）
 - **Tailscale**（只有要通过 Funnel 对外暴露时才需要）
 - **ripgrep**（`grep` / `glob` 用，可用 `MCP_RG_PATH` 指定路径）
@@ -35,13 +41,72 @@
 ## 快速开始
 
 ```powershell
+git clone https://github.com/imx123/deskrelay.git
+cd deskrelay
 npm install
 npm run gen-token -- --write     # 生成 256-bit token 并写入 .env
 npm start                        # 构建并启动，监听 127.0.0.1:8080
-.\scripts\setup-funnel.ps1      # Funnel：公网 10000 -> 127.0.0.1:8080
+.\scripts\setup-funnel.ps1      # Funnel：公网 10000 -> 127.0.0.1:8080（详见下一节）
 ```
 
-要使用破坏性命令的窗口确认，请改用 `.\scripts\start-console.ps1` 启动（见"运维"）。
+要使用破坏性命令的窗口确认，请改用 `.\scripts\start-console.ps1` 启动
+## 配置 Tailscale Funnel
+
+Funnel 把本机的 `127.0.0.1:8080` 以 `https://<机器名>.<tailnet>.ts.net:<公网端口>` 的形式暴露到公网：Tailscale 签发证书并在本机终止 TLS，再把请求转发到回环端口。
+
+**前置条件**（缺一条 Funnel 就起不来）：
+
+- Tailscale 客户端 v1.38.3 或更新，并且已登录（`tailscale status` 正常）。
+- tailnet 已开启 MagicDNS 和 HTTPS 证书。
+- tailnet 策略文件里有 `funnel` 节点属性。用 CLI 首次启用 Funnel 时 Tailscale 会自动加上；也可以在管理后台的 Access controls 里手动加：
+
+  ```json
+  {
+    "nodeAttrs": [
+      { "target": ["autogroup:member"], "attr": ["funnel"] }
+    ]
+  }
+  ```
+
+- Windows 上要用**管理员**控制台运行 `tailscale` 命令。
+
+**限制**：
+
+- 公网端口只能是 **443、8443、10000** 之一（本项目默认用 10000）；本机目标端口不受限。
+- 同一个端口不能同时是 Serve（仅 tailnet）和 Funnel（公网），最后执行的那条命令决定它是私有还是公开。
+- 公网 DNS 记录最长要 10 分钟才生效；Funnel 流量经过 Tailscale 中继，有不可配置的带宽限制。
+
+**用仓库自带脚本**（只动 `-HttpsPort` 这一条映射；端口已被别的映射占用时直接拒绝执行）：
+
+```powershell
+.\scripts\setup-funnel.ps1                      # 公网 10000 -> 127.0.0.1:8080
+.\scripts\setup-funnel.ps1 -Port 9000           # 公网 10000 -> 127.0.0.1:9000
+.\scripts\setup-funnel.ps1 -HttpsPort 443       # 443 已被占用时会拒绝执行
+.\scripts\setup-funnel.ps1 -Status              # 查看当前 Funnel 状态
+.\scripts\setup-funnel.ps1 -Off                 # 只关掉这一条 Funnel
+```
+
+等价的原生命令：
+
+```powershell
+tailscale funnel --https=10000 --bg --yes 127.0.0.1:8080
+tailscale funnel status
+tailscale funnel --https=10000 off
+```
+
+**不要用 `tailscale funnel reset`**：它会清掉这台机器上所有 Serve / Funnel 映射，包括本服务之外的。要停本服务只用 `-Off`。
+
+**配完还要做两件事**：
+
+1. 把 `.env` 里的 `MCP_PUBLIC_URL` 填成 Funnel 的完整地址（带端口，例如 `https://<机器名>.<tailnet>.ts.net:10000`）。它用作 OAuth issuer 和破坏性命令确认链接的域名；不填时从请求头推导，填错会让授权页和确认链接指向错误地址。
+2. 从**公网**验证一次：手机关掉 Wi-Fi 和 Tailscale，用移动网络访问 `https://<机器名>.<tailnet>.ts.net:10000/healthz`，应返回 `{"status":"ok","confirm_channel":"console"|"web"}`。在 tailnet 内能访问只能说明 Serve 那条路通，不能证明 Funnel 生效。
+
+**只在 tailnet 内用**（更安全）：把 Funnel 换成 Serve，地址和证书一样，但公网访问不到。
+
+```powershell
+tailscale serve --bg --https=10000 http://127.0.0.1:8080
+tailscale serve --https=10000 off
+```（见"运维"）。
 
 查看 token（不要贴到聊天或提交到仓库）：
 
@@ -642,3 +707,9 @@ scripts/oauth-test.mjs     OAuth 全流程自检
 scripts/console-confirm-test.mjs  确认通道自检（命令行 + 网页两条路径）
 scripts/harness-test.mjs     文件、Git、后台进程、工作区、图片与 subagent 工具的协议层自检
 ```
+
+## 许可与安全上报
+
+- 许可：[MIT](LICENSE)，按“现状”提供，无任何担保。
+- 安全问题：请不要在公开 issue 里贴可直接利用的细节。先开一个 issue 说明影响范围和复现条件，维护者会跟进。
+- 这是个人维护的项目：不承诺响应时间，不保证向后兼容，也不承诺排期任何功能请求。
