@@ -49,7 +49,8 @@ npm start                        # 构建并启动，监听 127.0.0.1:8080
 .\scripts\setup-funnel.ps1      # Funnel：公网 10000 -> 127.0.0.1:8080（详见下一节）
 ```
 
-要使用破坏性命令的窗口确认，请改用 `.\scripts\start-console.ps1` 启动
+要使用破坏性命令的窗口确认，请改用 `.\scripts\start-console.ps1` 启动（见"运维"）。
+
 ## 配置 Tailscale Funnel
 
 Funnel 把本机的 `127.0.0.1:8080` 以 `https://<机器名>.<tailnet>.ts.net:<公网端口>` 的形式暴露到公网：Tailscale 签发证书并在本机终止 TLS，再把请求转发到回环端口。
@@ -106,7 +107,7 @@ tailscale funnel --https=10000 off
 ```powershell
 tailscale serve --bg --https=10000 http://127.0.0.1:8080
 tailscale serve --https=10000 off
-```（见"运维"）。
+```
 
 查看 token（不要贴到聊天或提交到仓库）：
 
